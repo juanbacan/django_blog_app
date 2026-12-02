@@ -1,8 +1,25 @@
+from pathlib import Path
+import subprocess
+
 from setuptools import setup, find_packages
+
+def package_version():
+    base_version = "0.1.36"
+    root = Path(__file__).resolve().parent
+    if not (root / ".git").exists():
+        return base_version
+
+    # pip compares distribution versions before replacing an installed Git build.
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "HEAD"], cwd=root, text=True, timeout=10,
+    ).strip()
+    return f"{base_version}+g{commit}"
+
+
 
 setup(
     name="django-blog-app",  # Nombre que tendrá en PyPI
-    version="0.1.36",         # Versión inicial (usa Semantic Versioning)
+    version=package_version(),         # Versión inicial (usa Semantic Versioning)
     packages=find_packages(),
     include_package_data=True,  # Incluye archivos declarados en MANIFEST.in
     install_requires=[

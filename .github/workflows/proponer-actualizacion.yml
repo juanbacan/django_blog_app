@@ -1,36 +1,30 @@
-name: Proponer la versión del paquete a los proyectos
+name: Proponer actualizaciones del paquete
 
 'on':
-  release:
-    types: [published]
+  push:
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Etiqueta o SHA existente para verificar el flujo sin abrir PRs
-        type: string
-        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: package-release-${{ github.event.release.tag_name || inputs.tag }}
+  group: package-consumers-main
   cancel-in-progress: false
 
 jobs:
   pull-requests:
-    if: ${{ github.event_name == 'workflow_dispatch' || (vars.PACKAGE_PR_ENABLED == 'true' && !github.event.release.prerelease) }}
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.PACKAGE_PR_ENABLED == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: main
           persist-credentials: false
       - name: Proponer la actualización en los proyectos activos
         env:
           PACKAGE_SOURCE_TOKEN: ${{ github.token }}
-          PACKAGE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           PACKAGE_PR_CONSUMERS: ${{ secrets.PACKAGE_PR_CONSUMERS }}
           PACKAGE_PR_APP_CLIENT_ID: ${{ vars.PACKAGE_PR_APP_CLIENT_ID }}
           PACKAGE_PR_APP_KEY: ${{ secrets.PACKAGE_PR_APP_KEY }}

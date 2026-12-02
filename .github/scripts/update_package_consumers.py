@@ -1,4 +1,4 @@
-"""Open one dependency PR per published package release and active consumer."""
+"""Keep one Django package update PR per active consumer at the tip of main."""
 import base64
 import json
 import os
@@ -13,9 +13,9 @@ from urllib.request import Request, urlopen
 
 API = "https://api.github.com"
 SHA = re.compile(r"^[0-9a-f]{40}$")
-TAG = re.compile(r"^v?[0-9]+\.[0-9]+\.[0-9]+(?:[.-][a-zA-Z0-9]+)*$")
 MANIFEST = re.compile(r"^(requirements[\w.-]*\.txt|requirements/paquete-[\w-]+\.txt)$")
 REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
+BOT = "pr-de-paquetes-django-juanbacan[bot]"
 
 
 class ApiError(Exception):
@@ -80,25 +80,17 @@ def app_token(owner, repo_names):
     return access["token"]
 
 
-def release_commit(token, source, tag, module, dry_run=False):
+def main_commit(token, source, module):
     path = f"/repos/{source}/git"
-    if dry_run and SHA.fullmatch(tag):
-        target = {"type": "commit", "sha": request(token, "GET", f"{path}/commits/{tag}")["sha"]}
-    elif TAG.fullmatch(tag):
-        target = request(token, "GET", f"{path}/ref/tags/{quote(tag, safe='')}")["object"]
-    else:
-        raise ValueError("La release necesita una etiqueta versionada como v1.2.3.")
-    for _ in range(5):
-        if target["type"] != "tag":
-            break
-        target = request(token, "GET", f"{path}/tags/{target['sha']}")["object"]
+    target = request(token, "GET", f"{path}/ref/heads/main")["object"]
     sha = target["sha"]
     if target["type"] != "commit" or not SHA.fullmatch(sha):
-        raise ValueError("La etiqueta no apunta a un commit válido.")
-    tree = request(token, "GET", f"{path}/trees/{sha}?recursive=1")
+        raise ValueError("La rama main del paquete no apunta a un commit válido.")
+    commit = request(token, "GET", f"{path}/commits/{sha}")
+    tree = request(token, "GET", f"{path}/trees/{commit['tree']['sha']}?recursive=1")
     migration = re.compile(rf"^{re.escape(module)}/migrations/[0-9][^/]*\.py$")
     if not any(migration.fullmatch(row["path"]) for row in tree["tree"]):
-        raise ValueError("La versión publicada debe incluir las migraciones del paquete.")
+        raise ValueError("El commit del paquete debe incluir sus migraciones de Django.")
     return sha
 
 
@@ -120,15 +112,18 @@ def manifest_update(original, distribution, source, target, allow_create):
     return None, f"{distribution} @ git+https://github.com/{source}.git@{target}\n"
 
 
-def update_project(source_token, token, source, sha, tag, config, row, dry_run):
+def update_project(source_token, token, source, sha, config, row, dry_run):
     repository = row["repo"]
     manifest = row["manifest"]
+    distribution = config["distribution"]
+    branch = f"dependencias/{source.split('/')[-1]}/main"
+    commit_prefix = f"Actualizar {distribution} a "
     api = f"/repos/{repository}"
-    branch_path = f"{api}/git/refs/heads"
     base = request(token, "GET", f"{api}/git/ref/heads/main")["object"]["sha"]
-    file = request(token, "GET", f"{api}/contents/{quote(manifest, safe='/')}?ref={base}", missing=True)
+    contents_path = f"{api}/contents/{quote(manifest, safe='/')}"
+    file = request(token, "GET", f"{contents_path}?ref={base}", missing=True)
     original = base64.b64decode(file["content"]).decode() if file else ""
-    previous, content = manifest_update(original, config["distribution"], source, sha, row["create"] and not file)
+    previous, content = manifest_update(original, distribution, source, sha, row["create"] and not file)
     previous = previous or row.get("baseline")
     if previous == sha:
         return "ya actualizado"
@@ -139,55 +134,76 @@ def update_project(source_token, token, source, sha, tag, config, row, dry_run):
         if relative in ("identical", "behind"):
             return "sin versión posterior"
         if relative != "ahead":
-            raise ValueError("El historial de la release diverge de la versión fijada.")
-    package = source.split("/")[-1]
-    branch = f"dependencias/{package}/{tag}-{sha[:8]}"
+            raise ValueError("El historial del paquete en main diverge de la versión fijada.")
     owner = repository.split("/")[0]
-    query = f"{api}/pulls?base=main&head={quote(f'{owner}:{branch}', safe='')}&state=all"
-    previous_prs = request(token, "GET", query)
-    if previous_prs:
-        return "PR ya registrado"
-    if dry_run:
-        return "PR previsto"
+    query = f"{api}/pulls?base=main&head={quote(f'{owner}:{branch}', safe='')}"
+    open_prs = request(token, "GET", f"{query}&state=open")
+    if open_prs and (len(open_prs) != 1 or open_prs[0]["user"]["login"] != BOT):
+        raise ValueError("La rama de actualización ya se usa en otro PR.")
 
+    message = commit_prefix + sha
     branch_ref = request(token, "GET", f"{api}/git/ref/heads/{branch}", missing=True)
+    head = None
+    unchanged = False
     if branch_ref:
         head = branch_ref["object"]["sha"]
-        remote = request(token, "GET", f"{api}/contents/{quote(manifest, safe='/')}?ref={head}")
-        if base64.b64decode(remote["content"]).decode() != content:
-            raise ValueError("La rama del PR ya existe con cambios distintos.")
-    else:
+        current = request(token, "GET", f"{api}/git/commits/{head}")
+        previous_sha = current["message"].removeprefix(commit_prefix)
+        if not SHA.fullmatch(previous_sha) or not current["parents"]:
+            raise ValueError("La rama de actualización contiene cambios ajenos a la App.")
+        previous_base = current["parents"][0]["sha"]
+        changes = request(token, "GET", f"{api}/compare/{previous_base}...{head}?per_page=1")
+        if {file["filename"] for file in changes["files"]} != {manifest}:
+            raise ValueError("La rama de actualización cambia archivos fuera del manifiesto.")
+        if previous_sha == sha and previous_base == base:
+            remote = request(token, "GET", f"{contents_path}?ref={head}")
+            unchanged = base64.b64decode(remote["content"]).decode() == content
+    if unchanged:
+        if open_prs:
+            return "PR ya actualizado"
+        latest = request(token, "GET", f"{query}&state=all&per_page=1")
+        if latest and latest[0]["head"]["sha"] == head:
+            return "PR ya cerrado"
+    if dry_run:
+        return "actualización prevista" if open_prs else "PR previsto"
+
+    if not unchanged:
         parent = request(token, "GET", f"{api}/git/commits/{base}")
         tree = request(token, "POST", f"{api}/git/trees", {
             "base_tree": parent["tree"]["sha"],
             "tree": [{"path": manifest, "mode": "100644", "type": "blob", "content": content}],
         })
+        # Keep the bot branch history and include the latest project main in the PR.
+        parents = [base, head] if head and head != base else [base]
         commit = request(token, "POST", f"{api}/git/commits", {
-            "message": f"Actualizar {config['distribution']} a {tag}",
+            "message": message,
             "tree": tree["sha"],
-            "parents": [base],
+            "parents": parents,
         })
-        try:
+        if head:
+            request(token, "PATCH", f"{api}/git/refs/heads/{branch}", {
+                "sha": commit["sha"], "force": False,
+            })
+        else:
             request(token, "POST", f"{api}/git/refs", {
                 "ref": f"refs/heads/{branch}", "sha": commit["sha"],
             })
-        except ApiError as error:
-            if error.status == 422 and request(token, "GET", query):
-                return "PR ya registrado"
-            raise
+    if open_prs:
+        return "PR actualizado"
+
     body = (
-        f"Actualiza `{config['distribution']}` a [{tag}](https://github.com/{source}/releases/tag/{tag}).\n\n"
-        f"Commit del paquete: `{sha}`.\n\n"
+        f"Fija `{distribution}` al commit de `main` indicado en `{manifest}`. "
+        "La App actualiza este PR con los siguientes pushes a `main` del paquete.\n\n"
         "Al fusionar este PR en `main`, el despliegue existente instalará esta versión "
         "y ejecutará las migraciones de Django."
     )
     try:
         request(token, "POST", f"{api}/pulls", {
             "head": branch, "base": "main",
-            "title": f"Actualizar {config['distribution']} a {tag}", "body": body,
+            "title": f"Actualizar {distribution} desde main", "body": body,
         })
     except ApiError as error:
-        if error.status == 422 and request(token, "GET", query):
+        if error.status == 422 and request(token, "GET", f"{query}&state=open"):
             return "PR ya registrado"
         raise
     return "PR abierto"
@@ -195,7 +211,6 @@ def update_project(source_token, token, source, sha, tag, config, row, dry_run):
 
 def main():
     source = os.environ["GITHUB_REPOSITORY"]
-    tag = os.environ["PACKAGE_TAG"]
     source_token = os.environ["PACKAGE_SOURCE_TOKEN"]
     dry_run = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
     raw = os.environ.get("PACKAGE_PR_CONSUMERS")
@@ -209,7 +224,7 @@ def main():
         and MANIFEST.fullmatch(row["manifest"]) for row in rows
     ):
         raise ValueError("El mapa de consumidores no corresponde a este paquete.")
-    sha = release_commit(source_token, source, tag, config["module"], dry_run)
+    sha = main_commit(source_token, source, config["module"])
     if not rows:
         print("Esta versión no tiene consumidores activos.")
         return 0
@@ -221,7 +236,7 @@ def main():
     errors = 0
     for index, row in enumerate(rows, start=1):
         try:
-            result = update_project(source_token, token, source, sha, tag, config, row, dry_run)
+            result = update_project(source_token, token, source, sha, config, row, dry_run)
             counts[result] = counts.get(result, 0) + 1
         except ApiError as error:
             errors += 1
