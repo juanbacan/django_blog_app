@@ -7,11 +7,6 @@ package-lock.json
 .idea/**
 .vscode/
 .venv/
-# Migrations: generarlas en cada proyecto/servidor (makemigrations).
-# Solo versionar migrations/__init__.py
-**/migrations/**
-!**/migrations
-!**/migrations/__init__.py
 /.idea
 /.idea/**
 .ipynb_checkpoints/
