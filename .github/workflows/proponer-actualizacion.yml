@@ -22,6 +22,8 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+      - name: Comprobar la apertura y actualización de PRs
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Proponer la actualización en los proyectos activos
         env:
           PACKAGE_SOURCE_TOKEN: ${{ github.token }}
